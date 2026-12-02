@@ -135,12 +135,25 @@ function TargetToggle() {
   );
 }
 
+function useVerifyWorkspace(mode: string | null, readyEnvironmentId: string | null) {
+  const composer = useComposer();
+  const selected = composer.selection?.environment;
+  useEffect(() => {
+    if (mode !== "verify" || composer.scope.kind !== "new-thread" || !readyEnvironmentId) return;
+    if (selected?.type === "reuse") return;
+    void composer.setSelection({
+      environment: { type: "reuse", environmentId: readyEnvironmentId },
+    }).catch(() => undefined);
+  }, [composer, mode, readyEnvironmentId, selected]);
+}
+
 function ModeButton() {
   const composer = useComposer();
   const projectId = useProjectId();
   const environmentId = useEnvironmentId();
   const { state, error } = useRouterState(projectId, environmentId);
   const mode = state?.mode ?? "direct";
+  useVerifyWorkspace(state?.mode ?? null, state?.environmentId ?? null);
   const active = ALL_MODES.find((item) => item.id === mode);
   const label = modeLabel(mode, state?.workflows ?? []);
   const badge = mode === "auto" && state?.lastDecision ? state.lastDecision : null;
@@ -193,7 +206,12 @@ function ModePopup() {
 
   function pick(next: string) {
     if (!projectId) return;
-    void rpc.call("state_set", { projectId, environmentId, mode: next });
+    const readyId = state?.environmentId ?? null;
+    void rpc.call("state_set", { projectId, environmentId, mode: next }).then(() => {
+      if (next !== "verify" || composer.scope.kind !== "new-thread" || !readyId) return;
+      if (composer.selection?.environment?.type === "reuse") return;
+      return composer.setSelection({ environment: { type: "reuse", environmentId: readyId } });
+    }).catch(() => undefined);
     composer.experimental_closePopup();
   }
 

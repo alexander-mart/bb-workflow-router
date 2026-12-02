@@ -309,6 +309,17 @@ export default async function plugin(bb: BbPluginApi) {
     return found.find((env) => env.path) ?? null;
   }
 
+  async function environmentById(projectId: string, environmentId: string): Promise<Environment | null> {
+    try {
+      const env = await bb.sdk.environments.get({ environmentId });
+      if (env.projectId !== projectId || !env.path) return null;
+      return env;
+    } catch (error: unknown) {
+      bb.log.warn(`Could not read workspace ${environmentId}. ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  }
+
   async function remoteScriptFound(env: Environment, script: string): Promise<boolean> {
     if (!env.path) return false;
     const path = script.startsWith("/") ? script : join(env.path, script);
@@ -497,6 +508,9 @@ export default async function plugin(bb: BbPluginApi) {
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
     if (ctx.initiator !== "user" || ctx.senderThreadId !== null) return { action: "proceed" };
     if (ctx.originPluginId === "workflows") return { action: "proceed" };
+    // Workflow workers are hidden threads. Routing them again rejects the
+    // spawn before their workspace is attached ("Failed to create thread").
+    if (ctx.thread.visibility === "hidden") return { action: "proceed" };
     const text = ctx.input.text.trim();
     if (!text) return { action: "proceed" };
 
@@ -536,7 +550,22 @@ export default async function plugin(bb: BbPluginApi) {
       mode = cached.name;
     }
     if (mode === "direct") return { action: "proceed" };
-    if (!ctx.environment?.path) {
+    // This hook runs before a new thread is admitted. A project-default send
+    // asks for a worktree that does not exist yet, so ctx.environment is empty
+    // and a reject is shown as "Failed to create thread". Verify / Audit binds
+    // a ready workspace before that send. If the thread already names one,
+    // use it even when the hook context has not filled the path.
+    const intentId = ctx.environmentIntent?.kind === "environment" ? ctx.environmentIntent.environmentId : null;
+    const boundId = intentId ?? ctx.thread.environmentId;
+    const environment = ctx.environment?.path
+      ? ctx.environment
+      : boundId
+        ? await environmentById(projectId, boundId)
+        : null;
+    if (!environment?.path) {
+      if (boundId) {
+        return { action: "wait", reason: "Waiting for the workspace before the workflow can start." };
+      }
       return { action: "reject", message: "This thread has no workspace, so the workflow cannot start." };
     }
     const key = routeKey(ctx.thread.id, text);
@@ -554,7 +583,7 @@ export default async function plugin(bb: BbPluginApi) {
       const runId = await startWorkflow({
         projectId,
         threadId: ctx.thread.id,
-        environment: ctx.environment,
+        environment,
         name: mode,
         task: text,
         target: resolved.target,
