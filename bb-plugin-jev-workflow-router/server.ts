@@ -86,7 +86,23 @@ const PROVIDER_ALIASES: Record<string, readonly string[]> = {
   gemini: ["gemini", "acp-gemini"],
 };
 
-type AgentSelection = { provider: string; model: string; reasoningLevel: string };
+type AgentSelection = { provider: string; model: string; reasoningLevel: string | null };
+type ReasoningModel = {
+  defaultReasoningEffort: string;
+  reasoningDiscovery?: "known" | "unknown";
+  supportedReasoningEfforts: readonly { reasoningEffort: string }[];
+};
+
+const LEGACY_ROLE = [
+  "function role(name) {",
+  "  var chosen = args.providers[name];",
+  "  return {",
+  "    provider: chosen.provider,",
+  "    model: chosen.model,",
+  "    reasoningLevel: chosen.reasoningLevel,",
+  "  };",
+  "}",
+].join("\n");
 type Decision = { kind: "direct" } | { kind: "workflow"; name: string };
 
 const templateDir = join(dirname(fileURLToPath(import.meta.url)), "templates");
@@ -97,6 +113,25 @@ function stateKey(projectId: string): string {
 
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+function explicitReasoning(model: ReasoningModel): string | null {
+  const supported = model.supportedReasoningEfforts.map((item) => item.reasoningEffort);
+  if (supported.includes(model.defaultReasoningEffort)) return model.defaultReasoningEffort;
+  const first = supported[0];
+  if (first) return first;
+  if (model.reasoningDiscovery === "known" && model.defaultReasoningEffort.length > 0) {
+    return model.defaultReasoningEffort;
+  }
+  return null;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function queuedText(content: readonly { type: string; text?: string }[]): string {
+  return content.flatMap((block) => (block.type === "text" && block.text ? [block.text] : [])).join("").trim();
 }
 
 function templateSource(name: string): string | null {
@@ -129,6 +164,7 @@ function customTemplate(name: string): string {
     "}",
     "function role(name) {",
     "  var chosen = args.providers[name];",
+    "  if (!chosen || !chosen.reasoningLevel) return {};",
     "  return { provider: chosen.provider, model: chosen.model, reasoningLevel: chosen.reasoningLevel };",
     "}",
     'phase("Run");',
@@ -222,6 +258,34 @@ export default async function plugin(bb: BbPluginApi) {
 
   const decisions = new Map<string, Decision>();
   const classifying = new Set<string>();
+  const routed = new Map<string, { mode: string; runId: string }>();
+  const starting = new Set<string>();
+
+  function routeKey(threadId: string, prompt: string): string {
+    return `${threadId}:${digest(prompt)}`;
+  }
+
+  function releasePrompt(threadId: string, prompt: string): void {
+    void (async () => {
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const rows = await bb.sdk.threads.queuedMessages.list({ threadId });
+        const mine = rows.filter((row) => {
+          const held = row.waitingOn?.kind === "plugin" && row.waitingOn.pluginId === bb.pluginId;
+          return held && queuedText(row.content) === prompt;
+        });
+        if (mine.length === 0) {
+          await delay(40 * (attempt + 1));
+          continue;
+        }
+        for (const row of mine) {
+          await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId: row.id });
+        }
+        return;
+      }
+    })().catch((error: unknown) => {
+      bb.log.warn(`Could not release the routed prompt. ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
 
   async function readStored(projectId: string): Promise<StoredState> {
     const raw = await bb.storage.kv.get<unknown>(stateKey(projectId));
@@ -289,7 +353,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (!source || !env.path) return;
     const path = join(env.path, ".bb", "workflows", `${name}.js`);
     try {
-      await bb.sdk.files.read({ hostId: env.hostId, path });
+      const existing = await bb.sdk.files.read({ hostId: env.hostId, path });
+      if (existing.content.includes(LEGACY_ROLE)) await writeWorkflow(env, name, source);
     } catch {
       await writeWorkflow(env, name, source);
     }
@@ -330,9 +395,12 @@ export default async function plugin(bb: BbPluginApi) {
     const catalog = await bb.sdk.providers.models({ environmentId, providerId: match.id });
     const model = catalog.models.find((item) => item.isDefault) ?? catalog.models[0];
     if (!model) throw new Error(`Provider ${match.id} has no models`);
-    const reasoningLevel = model.defaultReasoningEffort
-      || model.supportedReasoningEfforts[0]?.reasoningEffort
-      || "medium";
+    const reasoningLevel = explicitReasoning(model);
+    if (!reasoningLevel) {
+      bb.log.warn(
+        `Provider ${match.id}/${model.model || model.id} accepts no explicit reasoning level. Workflow steps for this role inherit the thread's model.`,
+      );
+    }
     return { provider: match.id, model: model.model || model.id, reasoningLevel };
   }
 
@@ -471,6 +539,17 @@ export default async function plugin(bb: BbPluginApi) {
     if (!ctx.environment?.path) {
       return { action: "reject", message: "This thread has no workspace, so the workflow cannot start." };
     }
+    const key = routeKey(ctx.thread.id, text);
+    const prior = routed.get(key);
+    if (prior && ctx.queuedMessages.length > 0) {
+      releasePrompt(ctx.thread.id, text);
+      return {
+        action: "wait",
+        reason: `Started ${prior.mode} (${prior.runId}). This prompt stays with that workflow.`,
+      };
+    }
+    if (starting.has(key)) return { action: "wait", reason: `Starting ${mode}` };
+    starting.add(key);
     try {
       const runId = await startWorkflow({
         projectId,
@@ -481,13 +560,18 @@ export default async function plugin(bb: BbPluginApi) {
         target: resolved.target,
         remoteRunScript: current.remote_run_script,
       });
+      if (routed.size > 200) routed.clear();
+      routed.set(key, { mode, runId });
+      releasePrompt(ctx.thread.id, text);
       return {
-        action: "reject",
-        message: `Started ${mode} (${runId}). This prompt was routed to that workflow instead of the selected model.`,
+        action: "wait",
+        reason: `Started ${mode} (${runId}). This prompt stays with that workflow.`,
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return { action: "reject", message: `Could not start ${mode}: ${message}` };
+    } finally {
+      starting.delete(key);
     }
   });
 

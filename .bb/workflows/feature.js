@@ -14,6 +14,7 @@ function shellRules(args) {
 }
 function role(name) {
   var chosen = args.providers[name];
+  if (!chosen || !chosen.reasoningLevel) return {};
   return {
     provider: chosen.provider,
     model: chosen.model,

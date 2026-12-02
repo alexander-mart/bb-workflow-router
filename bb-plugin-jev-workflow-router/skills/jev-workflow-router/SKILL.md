@@ -21,6 +21,8 @@ Set them with `bb plugin config jev-workflow-router set <key> <value>`.
 
 If the project root contains `remote_run_script`, the target starts as Hybrid. The toolbar toggle stores a manual override for that project.
 
-`Direct` sends the prompt through the normal BB pipeline. Any other mode starts `.bb/workflows/<mode>.js` and does not also send the prompt to the selected model. `Auto (Jev)` classifies first and falls back to Direct when the key is missing or the request fails. `Script / MV3` always uses the local target.
+`Direct` sends the prompt through the normal BB pipeline. Any other mode starts `.bb/workflows/<mode>.js` in the same thread and keeps that thread. The prompt is not also sent to the selected model. `Auto (Jev)` classifies first and falls back to Direct when the key is missing or the request fails. `Script / MV3` always uses the local target.
+
+A provider role is passed to the workflow only when that model accepts an explicit reasoning level. Gemini CLI models currently advertise no explicit level, so a role pointed at Gemini inherits the thread's own model.
 
 To add a workflow, choose `Add / Edit Workflow` in the mode menu, or drop a `.js` file in `.bb/workflows/` or `~/.bb/workflows/`. The file must start with `export const meta` and use a lowercase kebab-case name. It appears in the menu on the next refresh. `args.task`, `args.target`, `args.remoteRunScript`, and `args.providers.fast|heavy|alt` (`provider`, `model`, `reasoningLevel`) are passed in.
